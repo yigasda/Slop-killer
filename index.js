@@ -63,6 +63,11 @@ const DEFAULT_SETTINGS = Object.freeze({
     rerollMax: 3,       // max continue attempts per message
     autoLearnEnabled: false,   // after manual ban, suggest similar n-grams found in chat
     rewriteMode: "rewrite",
+    rewriteApiMode: "current",   // which connection runs the rewrite: "current" | "profile" | "custom"
+    rewriteProfileId: "",        // Connection Manager profile id (profile mode)
+    rewriteProfileModel: "",     // model override for the profile ("" = profile's own model)
+    rewriteCustomUrl: "",        // OpenAI-compatible base URL, e.g. https://host/v1 (custom mode)
+    rewriteCustomModel: "",      // model id for the custom endpoint
     characters: {},     // charName -> { banned: [], allowed: [] }
     global: { banned: [], allowed: [] },   // applied across every character
     activeTab: "banned",                   // remembered between sessions
@@ -793,11 +798,142 @@ function looksLikeEcho(replacement, before, after) {
     return false;
 }
 
+// ====================================================================
+// Rewrite connection — 현재 연결 / 커넥션 프로필 / 커스텀 API
+// ====================================================================
+const REWRITE_API_LABEL = { current: "현재 연결", profile: "커넥션 프로필", custom: "커스텀 API" };
+// The custom API key lives in this browser's localStorage only — never in
+// extensionSettings (settings.json is plain text and gets backed up/exported).
+const CUSTOM_KEY_STORAGE = "slop_killer_rewrite_custom_key";
+let _rewriteApiErrAt = 0;   // throttle for the failure toast
+let _refreshRewriteApi = null;   // set by bindRewriteApi; re-syncs the connection UI when the window opens
+
+function getCustomApiKey() {
+    try { return localStorage.getItem(CUSTOM_KEY_STORAGE) || ""; } catch { return ""; }
+}
+function setCustomApiKey(v) {
+    try { v ? localStorage.setItem(CUSTOM_KEY_STORAGE, v) : localStorage.removeItem(CUSTOM_KEY_STORAGE); } catch { /* ignore */ }
+}
+
+// Extra request fields for the custom endpoint (routed through SillyTavern's own
+// server as chat_completion_source "custom", so there are no CORS problems).
+// The key is sent as an Authorization header override; when it is blank,
+// SillyTavern falls back to its saved Custom API key.
+function customEndpointFields(s) {
+    const url = String(s.rewriteCustomUrl || "").trim().replace(/\/+$/, "");
+    if (!url) throw new Error("커스텀 API 주소가 비어 있습니다");
+    const out = { chat_completion_source: "custom", custom_url: url };
+    const key = getCustomApiKey();
+    if (key) out.custom_include_headers = `Authorization: ${JSON.stringify("Bearer " + key)}`;
+    return out;
+}
+
+// Connection Manager profiles usable for the rewrite. [] when the built-in
+// Connection Manager extension is disabled or this SillyTavern is too old.
+function getRewriteProfiles() {
+    const c = ctx();
+    try {
+        const svc = c.ConnectionManagerRequestService;
+        if (svc?.getSupportedProfiles) return svc.getSupportedProfiles() || [];
+        return c.extensionSettings?.connectionManager?.profiles || [];
+    } catch { return []; }
+}
+
+// Send the rewrite through a connection profile or the custom endpoint.
+// Returns the raw reply text; throws on any failure.
+async function generateRewriteExternal(c, apiMode, prompt, systemPrompt, responseLength) {
+    const s = getSettings();
+    const messages = [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: prompt },
+    ];
+    // Same idea as the current-connection path: a mechanical edit needs no chain-of-thought.
+    const noReasoning = { include_reasoning: false, reasoning_effort: "low" };
+
+    if (apiMode === "profile") {
+        const svc = c.ConnectionManagerRequestService;
+        if (!svc?.sendRequest) throw new Error("이 실리태번 버전은 커넥션 프로필 요청을 지원하지 않습니다");
+        if (!s.rewriteProfileId) throw new Error("커넥션 프로필을 선택하세요");
+        const profile = svc.getProfile(s.rewriteProfileId);
+        const isChat = c.CONNECT_API_MAP?.[profile.api]?.selected === "openai";
+        const override = isChat ? { ...noReasoning } : {};
+        if (s.rewriteProfileModel) override.model = s.rewriteProfileModel;
+        console.log(`[SlopKiller] 커넥션 프로필로 다시쓰기: ${profile.name} / 모델=${override.model || profile.model}`);
+        const out = await svc.sendRequest(s.rewriteProfileId, messages, responseLength,
+            { stream: false, extractData: true, includePreset: true, includeInstruct: true }, override);
+        return String(out?.content ?? "");
+    }
+
+    const svc = c.ChatCompletionService;
+    if (!svc?.processRequest) throw new Error("이 실리태번 버전은 커스텀 API 요청을 지원하지 않습니다");
+    if (!s.rewriteCustomModel) throw new Error("커스텀 API 모델을 선택하세요");
+    console.log(`[SlopKiller] 커스텀 API로 다시쓰기: ${s.rewriteCustomUrl} / 모델=${s.rewriteCustomModel}`);
+    const out = await svc.processRequest({
+        stream: false,
+        messages,
+        max_tokens: responseLength,
+        model: s.rewriteCustomModel,
+        ...customEndpointFields(s),
+        ...noReasoning,
+    }, {}, true, null);
+    return String(out?.content ?? "");
+}
+
+// Ask SillyTavern's server for the model list of a chat-completion endpoint
+// (same /status route the API Connections panel uses). Returns sorted model ids.
+async function fetchRewriteModels(apiMode) {
+    const c = ctx();
+    const s = getSettings();
+    let body;
+    if (apiMode === "custom") {
+        body = customEndpointFields(s);
+    } else {
+        const profile = getRewriteProfiles().find(p => p.id === s.rewriteProfileId);
+        if (!profile) throw new Error("커넥션 프로필을 선택하세요");
+        const map = c.CONNECT_API_MAP?.[profile.api];
+        if (map?.selected !== "openai" || !map.source) {
+            throw new Error("이 프로필은 모델 목록을 불러올 수 없는 종류입니다 (Chat Completion 프로필만 가능)");
+        }
+        body = { chat_completion_source: map.source, custom_url: profile["api-url"], secret_id: profile["secret-id"] };
+    }
+    const res = await fetch("/api/backends/chat-completions/status", {
+        method: "POST",
+        headers: c.getRequestHeaders(),
+        cache: "no-cache",
+        body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || data.error) throw new Error("모델 목록을 가져오지 못했습니다 (주소·키 확인)");
+    const list = Array.isArray(data) ? data : (data.data ?? data.models ?? []);
+    const ids = (Array.isArray(list) ? list : [])
+        .map(m => typeof m === "string" ? m : (m?.id ?? m?.name ?? ""))
+        .map(x => String(x).trim()).filter(Boolean);
+    return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+}
+
 // Run the rewrite generation. Tries generateRaw FIRST — it sends only the
 // system+prompt without chat history, which is critical: chat history may
 // contain NSFW or images that trip Vertex safety filters and force an empty
 // response. Falls back to generateQuietPrompt.
 async function generateRewrite(c, prompt, systemPrompt, responseLength) {
+    // "커넥션 프로필" / "커스텀 API" 모드: 현재 연결을 건드리지 않고 별도 연결로 보낸다.
+    // 실패해도 현재 연결로 몰래 폴백하지 않는다 (다른 모델로 토큰이 나가면 안 되므로).
+    const apiMode = getSettings().rewriteApiMode;
+    if (apiMode === "profile" || apiMode === "custom") {
+        try {
+            return await generateRewriteExternal(c, apiMode, prompt, systemPrompt, responseLength);
+        } catch (err) {
+            const msg = err?.cause?.message ?? err?.message ?? String(err);
+            console.error(`[SlopKiller] ${REWRITE_API_LABEL[apiMode]} 요청 실패:`, err);
+            const now = Date.now();
+            if (now - _rewriteApiErrAt > 10000) {
+                _rewriteApiErrAt = now;
+                toastr?.error?.(`다시쓰기 실패 (${REWRITE_API_LABEL[apiMode]}): ${msg}`);
+            }
+            return "";
+        }
+    }
+
     const genRaw = c.generateRaw ?? globalThis.generateRaw;
     const genQuiet = c.generateQuietPrompt ?? globalThis.generateQuietPrompt;
     console.log(`[SlopKiller] generateRaw=${typeof genRaw}, generateQuietPrompt=${typeof genQuiet}, responseLength=${responseLength}`);
@@ -1688,6 +1824,37 @@ function buildPanel() {
                     <p class="sk_hint">금지 표현이 든 <b>문장만</b> 별도로 모델에 요청해 같은 의미·감정을 유지하면서 자연스럽게 다시 씁니다. 나머지 메시지는 그대로 유지됩니다. (토큰 추가 소모)</p>
                     <label>한 구간 재시도 — 최대 <span id="sk_rerollMax_val">${s.rerollMax}</span>회</label>
                     <input id="sk_rerollMax" type="range" min="1" max="5" value="${s.rerollMax}" class="sk_slider">
+                    <label>다시쓰기에 쓸 연결</label>
+                    <select id="sk_rewriteApiMode" class="text_pole">
+                        <option value="current">현재 연결</option>
+                        <option value="profile">커넥션 프로필</option>
+                        <option value="custom">커스텀 API</option>
+                    </select>
+                    <div class="sk_api_block" data-api="current" hidden>
+                        <p class="sk_hint">지금 실리태번에 연결된 API와 모델을 그대로 씁니다. 모델: <b id="sk_rewrite_current_model"></b></p>
+                    </div>
+                    <div class="sk_api_block" data-api="profile" hidden>
+                        <label>프로필</label>
+                        <select id="sk_rewriteProfileId" class="text_pole"></select>
+                        <label>모델</label>
+                        <div class="sk_preset_row">
+                            <select id="sk_rewriteProfileModel" class="text_pole"></select>
+                            <button id="sk_rewriteProfileModel_fetch" class="menu_button" title="이 프로필의 API에서 모델 목록 불러오기">불러오기</button>
+                        </div>
+                        <p class="sk_hint">연결 프로필에 저장된 API·키를 씁니다. 채팅에 쓰는 현재 연결은 바뀌지 않습니다.</p>
+                    </div>
+                    <div class="sk_api_block" data-api="custom" hidden>
+                        <label>API 주소</label>
+                        <input id="sk_rewriteCustomUrl" type="text" class="text_pole" placeholder="https://example.com/v1" spellcheck="false" autocomplete="off">
+                        <label>API 키</label>
+                        <input id="sk_rewriteCustomKey" type="password" class="text_pole" placeholder="비워두면 실리태번에 저장된 Custom 키 사용" autocomplete="off">
+                        <label>모델</label>
+                        <div class="sk_preset_row">
+                            <select id="sk_rewriteCustomModel" class="text_pole"></select>
+                            <button id="sk_rewriteCustomModel_fetch" class="menu_button" title="이 주소에서 모델 목록 불러오기">불러오기</button>
+                        </div>
+                        <p class="sk_hint">OpenAI 호환 주소(<code>/v1</code>까지)를 넣으세요. 키는 이 기기 브라우저에만 저장되고 설정 파일·내보내기에는 들어가지 않습니다.</p>
+                    </div>
 
                     <hr>
                     <h4><i class="fa-solid fa-gauge-high sk_h4_icon"></i>반복 페널티 올리기</h4>
@@ -1771,6 +1938,109 @@ function bindSlider(id, key, parser = parseInt, after) {
     if (!el) return;
     el.addEventListener("input", () => { s[key] = parser(el.value); if (lbl) lbl.textContent = el.value; });
     el.addEventListener("change", () => { save(); after?.(); });
+}
+
+// ---- Rewrite connection (현재 연결 / 커넥션 프로필 / 커스텀 API) ----
+function bindRewriteApi() {
+    const s = getSettings();
+    const $ = (id) => document.getElementById(id);
+    const modeSel = $("sk_rewriteApiMode");
+    if (!modeSel) return;
+    const profSel = $("sk_rewriteProfileId");
+    const profModelSel = $("sk_rewriteProfileModel");
+    const customModelSel = $("sk_rewriteCustomModel");
+    const urlEl = $("sk_rewriteCustomUrl");
+    const keyEl = $("sk_rewriteCustomKey");
+
+    // Fill a model <select>. `first` is an optional [value, label] pinned on top;
+    // the saved model stays selectable even when it is not in the fetched list.
+    const fillModels = (sel, ids, current, first) => {
+        const all = [...ids];
+        if (current && !all.includes(current)) all.unshift(current);
+        let html = first ? `<option value="${escapeHtml(first[0])}">${escapeHtml(first[1])}</option>` : "";
+        if (!first && all.length === 0) html = `<option value="">(불러오기를 눌러 주세요)</option>`;
+        html += all.map(id => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`).join("");
+        sel.innerHTML = html;
+        sel.value = current || "";
+    };
+
+    const profileDefaultLabel = () => {
+        const p = getRewriteProfiles().find(x => x.id === s.rewriteProfileId);
+        return `프로필 기본 모델${p?.model ? ` (${p.model})` : ""}`;
+    };
+
+    const renderProfiles = () => {
+        const profiles = getRewriteProfiles();
+        let html = `<option value="">${profiles.length ? "(프로필 선택)" : "(사용할 수 있는 프로필 없음)"}</option>`;
+        html += profiles.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name || p.id)}</option>`).join("");
+        if (s.rewriteProfileId && !profiles.some(p => p.id === s.rewriteProfileId)) {
+            html += `<option value="${escapeHtml(s.rewriteProfileId)}">(삭제된 프로필)</option>`;
+        }
+        profSel.innerHTML = html;
+        profSel.value = s.rewriteProfileId || "";
+    };
+
+    const showMode = () => {
+        document.querySelectorAll("#slop_killer_panel .sk_api_block").forEach(el => {
+            el.hidden = el.dataset.api !== s.rewriteApiMode;
+        });
+        if (s.rewriteApiMode === "current") {
+            let model = "";
+            try { model = ctx().getChatCompletionModel?.() || ""; } catch { /* not a chat-completion connection */ }
+            $("sk_rewrite_current_model").textContent = model || "(현재 연결 설정을 따름)";
+        }
+        if (s.rewriteApiMode === "profile") renderProfiles();
+    };
+
+    modeSel.value = REWRITE_API_LABEL[s.rewriteApiMode] ? s.rewriteApiMode : "current";
+    modeSel.addEventListener("change", () => { s.rewriteApiMode = modeSel.value; save(); showMode(); });
+
+    renderProfiles();
+    fillModels(profModelSel, [], s.rewriteProfileModel, ["", profileDefaultLabel()]);
+    profSel.addEventListener("change", () => {
+        s.rewriteProfileId = profSel.value;
+        s.rewriteProfileModel = "";   // a model picked for another profile makes no sense here
+        fillModels(profModelSel, [], "", ["", profileDefaultLabel()]);
+        save();
+    });
+    profModelSel.addEventListener("change", () => { s.rewriteProfileModel = profModelSel.value; save(); });
+
+    urlEl.value = s.rewriteCustomUrl || "";
+    urlEl.addEventListener("input", () => { s.rewriteCustomUrl = urlEl.value.trim(); });
+    urlEl.addEventListener("change", save);
+    keyEl.value = getCustomApiKey();
+    keyEl.addEventListener("change", () => setCustomApiKey(keyEl.value.trim()));
+    fillModels(customModelSel, [], s.rewriteCustomModel);
+    customModelSel.addEventListener("change", () => { s.rewriteCustomModel = customModelSel.value; save(); });
+
+    const bindFetch = (btnId, apiMode, onList) => {
+        const btn = $(btnId);
+        btn.addEventListener("click", async () => {
+            if (apiMode === "custom") setCustomApiKey(keyEl.value.trim());   // key may not have fired "change" yet
+            btn.disabled = true;
+            try {
+                const ids = await fetchRewriteModels(apiMode);
+                if (ids.length === 0) throw new Error("모델 목록이 비어 있습니다");
+                onList(ids);
+                toastr?.success?.(`모델 ${ids.length}개 불러옴`);
+            } catch (err) {
+                console.error("[SlopKiller] 모델 목록 불러오기 실패:", err);
+                toastr?.error?.(err?.message ?? String(err));
+            } finally {
+                btn.disabled = false;
+            }
+        });
+    };
+    bindFetch("sk_rewriteProfileModel_fetch", "profile", (ids) => {
+        fillModels(profModelSel, ids, s.rewriteProfileModel, ["", profileDefaultLabel()]);
+    });
+    bindFetch("sk_rewriteCustomModel_fetch", "custom", (ids) => {
+        if (!s.rewriteCustomModel) { s.rewriteCustomModel = ids[0]; save(); }
+        fillModels(customModelSel, ids, s.rewriteCustomModel);
+    });
+
+    _refreshRewriteApi = showMode;
+    showMode();
 }
 
 // ---- Preset CRUD ----
@@ -1999,6 +2269,7 @@ function bindPanel() {
     bindCheckbox("sk_autoLearnEnabled", "autoLearnEnabled");
     bindCheckbox("sk_autoReroll",       "autoReroll");
     bindSlider("sk_rerollMax",           "rerollMax");
+    bindRewriteApi();
     bindCheckbox("sk_dragToBan",        "dragToBan");
     bindCheckbox("sk_highlightEnabled", "highlightEnabled", refreshAllHighlights);
 
@@ -2306,6 +2577,7 @@ function openWindow() {
     if (bd) bd.style.display = "block";
     win.style.display = "flex";
     renderPanel();
+    _refreshRewriteApi?.();   // profiles / current model may have changed since the panel was built
     const menu = document.getElementById("extensionsMenu");
     if (menu) menu.style.display = "none";
 }
