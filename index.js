@@ -1857,7 +1857,7 @@ function buildPanel() {
                         <input id="sk_autoReroll" type="checkbox" ${s.autoReroll ? "checked" : ""}>
                         <span>등록한 금지어가 답변에 나오면 자동으로 다시 생성합니다</span>
                     </label>
-                    <p class="sk_hint">금지 표현이 든 <b>문장만</b> 별도로 모델에 요청해 같은 의미·감정을 유지하면서 자연스럽게 다시 씁니다. 나머지 메시지는 그대로 유지됩니다. (토큰 추가 소모)</p>
+                    <p class="sk_hint">금지 표현이 든 <b>문장만</b> 별도로 모델에 요청해 자연스럽게 다시 씁니다. 나머지 메시지는 그대로 유지됩니다. (토큰 추가 소모)</p>
                     <label>한 구간 재시도 — 최대 <span id="sk_rerollMax_val">${s.rerollMax}</span>회</label>
                     <input id="sk_rerollMax" type="range" min="1" max="5" value="${s.rerollMax}" class="sk_slider">
                     <label>다시쓰기에 쓸 연결</label>
@@ -1872,7 +1872,7 @@ function buildPanel() {
                             <select id="sk_rewriteCurrentModel" class="text_pole"></select>
                             <button id="sk_rewriteCurrentModel_fetch" class="menu_button" title="현재 연결의 모델 목록 불러오기">불러오기</button>
                         </div>
-                        <p class="sk_hint">지금 실리태번에 연결된 API를 그대로 씁니다. 모델을 고르면 다시쓰기 때만 그 모델로 보내고, 채팅 모델은 그대로입니다. (Chat Completion 연결에서만 선택 가능)</p>
+                        <p class="sk_hint">지금 실리태번에 연결된 API를 그대로 씁니다.</p>
                     </div>
                     <div class="sk_api_block" data-api="profile" hidden>
                         <label>프로필</label>
