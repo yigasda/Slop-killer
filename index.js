@@ -429,6 +429,56 @@ function maskWithSentinels(text) {
     return { mtext, ph };
 }
 
+// Ordinary formatting tags — never suggested as an "ignore region", since prose
+// routinely lives inside them.
+const SUGGEST_SKIP_TAGS = new Set((
+    "a b i u s em strong span div p br hr font small big sub sup code pre q " +
+    "blockquote center details summary ul ol li table thead tbody tr td th " +
+    "h1 h2 h3 h4 h5 h6 img style script"
+).split(" "));
+
+// Find <tag>…</tag> blocks that recur across recent AI messages (status panels,
+// trackers, hidden-thought blocks) and are not yet covered by an ignore regex.
+// Returns [{ tag, count, pattern }] sorted by how many messages contain the tag.
+function suggestIgnoreTags() {
+    const s = getSettings();
+    const chat = ctx().chat || [];
+    const msgs = chat.filter(m =>
+        m && !m.is_user && !m.is_system && typeof m.mes === "string" && m.mes.trim()
+    ).slice(-s.scanDepth);
+    if (msgs.length === 0) return [];
+
+    const blockRe = /<([A-Za-z][\w-]*)(?:\s[^<>]*)?>[\s\S]*?<\/\1\s*>/g;
+    const seen = new Map();   // tag -> { count, sample }
+    for (const m of msgs) {
+        const inThis = new Set();
+        for (const hit of m.mes.matchAll(blockRe)) {
+            const tag = hit[1].toLowerCase();
+            if (SUGGEST_SKIP_TAGS.has(tag) || inThis.has(tag)) continue;
+            inThis.add(tag);
+            const e = seen.get(tag) || { count: 0, sample: hit[0] };
+            e.count++;
+            seen.set(tag, e);
+        }
+    }
+
+    const existing = compileIgnoreRegexes();
+    const covered = (sample) => existing.some(re => {
+        re.lastIndex = 0;
+        const hit = re.exec(sample);
+        re.lastIndex = 0;
+        return !!hit && hit[0].length >= sample.length - 2;
+    });
+    // "Recurring" = in at least 3 messages (or all of them in a very short chat).
+    const need = Math.min(3, msgs.length);
+    const out = [];
+    for (const [tag, e] of seen) {
+        if (e.count < need || covered(e.sample)) continue;
+        out.push({ tag, count: e.count, pattern: `<${tag}\\b[^>]*>.*?</${tag}>` });
+    }
+    return out.sort((a, b) => b.count - a.count);
+}
+
 function computeCounts() {
     const s = getSettings();
     const stop = effectiveStopwords();
@@ -1802,6 +1852,11 @@ function buildPanel() {
                         <button id="sk_ignore_add" class="menu_button">추가</button>
                     </div>
                     <div id="sk_ignore_list" class="sk_list"></div>
+                    <div id="sk_ignore_suggest_wrap" hidden>
+                        <label>자동 추천</label>
+                        <p class="sk_hint">최근 메시지에 반복해서 나오는 태그 블록입니다. +를 누르면 제외 영역에 추가됩니다.</p>
+                        <div id="sk_ignore_suggest" class="sk_list"></div>
+                    </div>
 
                     <hr>
                     <h4><i class="fa-solid fa-filter sk_h4_icon"></i>불용어</h4>
@@ -2513,6 +2568,26 @@ function renderDetectLists() {
         v => listSettingRemove("customStopwords", STOPWORD_SPLIT, v));
     renderSimpleList("sk_ignore_list", parseListSetting(s.ignoreRegexes, IGNORE_SPLIT),
         v => listSettingRemove("ignoreRegexes", IGNORE_SPLIT, v));
+    renderIgnoreSuggestions();
+}
+
+// Recurring tag blocks not yet excluded — one tap adds the regex.
+function renderIgnoreSuggestions() {
+    const wrap = document.getElementById("sk_ignore_suggest_wrap");
+    const box = document.getElementById("sk_ignore_suggest");
+    if (!wrap || !box) return;
+    let items = [];
+    try { items = suggestIgnoreTags(); } catch (err) { console.warn("[SlopKiller] 제외 영역 추천 실패:", err); }
+    wrap.hidden = items.length === 0;
+    box.innerHTML = items.map(it => {
+        const text = escapeHtml(`<${it.tag}> — 메시지 ${it.count}개`);
+        return `<div class="sk_list_row">
+            <span class="sk_list_text" title="${escapeHtml(it.pattern)}">${text}</span>
+            <button class="sk_list_remove" data-p="${escapeHtml(it.pattern)}" title="제외 영역에 추가">+</button>
+        </div>`;
+    }).join("");
+    box.querySelectorAll(".sk_list_remove").forEach(b =>
+        b.addEventListener("click", () => listSettingAdd("ignoreRegexes", IGNORE_SPLIT, b.dataset.p)));
 }
 
 // ====================================================================
