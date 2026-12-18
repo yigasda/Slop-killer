@@ -1052,3 +1052,22 @@ body[data-sk-theme]:not([data-sk-theme="system"]) #slop_killer_panel .sk_color_c
 .sk_al_confirm:hover {
     background: rgba(255, 100, 100, 1) !important;
 }
+
+/* 메시지별 다시쓰기 버튼 */
+#chat .mes[is_user="true"] .sk_mes_rewrite,
+body.sk_hide_mes_btn .sk_mes_rewrite { display: none !important; }
+
+/* 통계 탭 */
+.sk_stats_summary {
+    font-size: 0.82em;
+    opacity: 0.8;
+    margin: 6px 0 8px;
+    line-height: 1.5;
+}
+.sk_stats_fixed {
+    flex-shrink: 0;
+    font-size: 0.78em;
+    opacity: 0.7;
+    white-space: nowrap;
+}
+#sk_frames_wrap { margin-top: 10px; }

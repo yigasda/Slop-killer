@@ -12,7 +12,7 @@ const PASTEL_CHIPS = [
     "#ffc6ff", "#ffb3c6", "#b5ead7", "#f9c74f",
 ];
 
-const TABS = ["banned", "global", "detect", "settings"];
+const TABS = ["banned", "global", "detect", "settings", "stats"];
 const SEARCH_THRESHOLD = 10;   // show search/sort UI when list has ≥ this many items
 const VALID_THEMES = new Set(["mono", "rose", "ivory", "sky"]);
 
@@ -57,6 +57,9 @@ const DEFAULT_SETTINGS = Object.freeze({
     highlightEnabled: true,
     highlightColor: "#ff6b6b",
     dragToBan: true,    // drag-select chat text → quick-add-to-banned popup
+    mesRewriteButton: true,   // per-message "rewrite repeated phrases" button
+    statsEnabled: true,       // per-character catch / rewrite counters
+    stats: {},                // charName -> { since, replies, hitReplies, phrases: { phrase: { c, f, s } } }
     penaltyEnabled: true,
     penaltyBoost: 0.3,  // added to freq/pres penalty on OpenAI-compatible backends
     autoReroll: true,   // re-generate (via continue) when a banned phrase appears
@@ -202,7 +205,30 @@ function extractCorePhrase(p) {
         .join(" ");
 }
 
+// A banned entry written as /pattern/ (optionally /pattern/i) is a regex ban:
+// it is kept verbatim (no lowercasing / suffix stripping) and matched as a regex.
+// Returns the pattern source, or null when `p` is an ordinary phrase.
+const _regexPhraseCache = new Map();
+function regexPhraseSource(p) {
+    const str = String(p ?? "").trim();
+    if (str.length < 3 || str[0] !== "/") return null;
+    if (_regexPhraseCache.has(str)) return _regexPhraseCache.get(str);
+    let src = null;
+    const m = str.match(/^\/(.+)\/[a-z]*$/s);
+    if (m) {
+        try {
+            new RegExp(m[1], "gi");
+            // a pattern that matches the empty string would "hit" everywhere — refuse it
+            if (!new RegExp(m[1], "i").test("")) src = m[1];
+        } catch { /* not a valid regex → treat as a literal phrase */ }
+    }
+    _regexPhraseCache.set(str, src);
+    return src;
+}
+function isRegexPhrase(p) { return regexPhraseSource(p) !== null; }
+
 function normalizePhrase(p) {
+    if (isRegexPhrase(p)) return String(p).trim();
     return extractCorePhrase(String(p).toLowerCase()).trim();
 }
 
@@ -527,7 +553,8 @@ function countOccurrencesInChat(phrase) {
     ).slice(-s.scanDepth);
     const needle = String(phrase).trim();
     if (!needle) return 0;
-    const re = new RegExp(escapeRe(needle), "gi");
+    const src = regexPhraseSource(needle);
+    const re = new RegExp(src !== null ? src : escapeRe(needle), "gi");
     let n = 0;
     for (const m of msgs) {
         const matches = maskIgnored(m.mes).match(re);
@@ -593,7 +620,8 @@ function mergeChains(entries) {
 // ranking only shows phrases that haven't been categorized yet.
 function rankSlop() {
     const banned = mergedBanned();
-    const isBanned = p => banned.includes(p) || banned.some(b => overlaps(b, p));
+    const banRegexes = banned.map(regexPhraseSource).filter(x => x !== null).map(src => new RegExp(src, "i"));
+    const isBanned = p => banned.includes(p) || banned.some(b => overlaps(b, p)) || banRegexes.some(re => re.test(p));
     const merged = mergeChains(aboveThreshold())
         .sort((a, b) => b.count - a.count || b.phrase.length - a.phrase.length);
     const kept = [];
@@ -603,6 +631,112 @@ function rankSlop() {
         kept.push({ phrase, count });
     }
     return kept;
+}
+
+// ====================================================================
+// Sentence-frame repetition — same skeleton, different words
+// ("아니라 ~였다", "마치 ~처럼", "not ~ but ~"). N-gram counting can't see
+// these because the content words change every time.
+// ====================================================================
+
+// Well-known frames, counted directly by regex.
+const FRAME_CATALOG = [
+    { label: "~가 아니라 ~였다",        src: "아니라[^.!?…\\n]{1,40}?(?:이었다|였다|었다|았다|이다)" },
+    { label: "마치 ~처럼",              src: "마치\\s[^.!?…\\n]{1,40}?(?:처럼|듯이|듯|같이|마냥)" },
+    { label: "~것만 같았다 / ~듯했다",  src: "(?:것만?\\s?같았다|듯했다|듯하다|듯싶었다)" },
+    { label: "~지 않을 수 없었다",      src: "지\\s않을\\s수\\s없" },
+    { label: "not ~, but ~",            src: "\\bnot\\s(?:just\\s|only\\s|merely\\s)?[^.!?\\n]{1,40}?[,;—–-]\\s?but\\b" },
+    { label: "wasn't ~ — it was ~",     src: "\\b(?:wasn't|isn't|was\\snot|is\\snot)\\s[^.!?\\n]{1,40}?[.;—–-]\\s?(?:it|this|that)\\s(?:was|is)\\b" },
+    { label: "as if ~ / as though ~",   src: "\\bas\\s(?:if|though)\\b" },
+    { label: "something between ~ and ~", src: "\\b(?:something\\sbetween|a\\s(?:mix|mixture|blend)\\sof)\\s[^.!?\\n]{1,40}?\\sand\\b" },
+    { label: "the kind of ~ that ~",    src: "\\bthe\\s(?:kind|sort|type)\\sof\\s[^.!?\\n]{1,30}?\\s(?:that|who|which)\\b" },
+];
+
+// Function words too generic to anchor a frame on their own.
+const FRAME_TRIVIAL = new Set((
+    "a an the of to in on at and or i you he she they we him her them his hers their our your " +
+    "my me us it its is are was were be been being this that these those " +
+    "그 이 저 것 거 나 너 우리 내 난 넌 제 그녀 그들 당신 걔 쟤 게 건 걸"
+).split(/\s+/));
+
+const FRAME_GAP = "[^\\s.!?…]+";
+
+// "~였다" / "아니라" token shapes → regex source that matches the frame in text.
+function frameShapeToRegexSource(shape) {
+    return shape.split(" ").map(tok =>
+        tok.startsWith("~") ? FRAME_GAP + escapeRe(tok.slice(1)) : escapeRe(tok)
+    ).join("[\\s,\"'*]+");
+}
+
+// Returns [{ label, count, src, example }] — frames repeated ≥ threshold times.
+function detectFrames() {
+    const s = getSettings();
+    const stop = effectiveStopwords();
+    const need = Math.max(3, s.threshold);
+    const msgs = (ctx().chat || []).filter(m =>
+        m && !m.is_user && !m.is_system && typeof m.mes === "string" && m.mes.trim()
+    ).slice(-s.scanDepth);
+    if (!msgs.length) return [];
+    const masked = msgs.map(m => maskIgnored(m.mes));
+    const out = [];
+
+    // 1) catalogue
+    for (const f of FRAME_CATALOG) {
+        let count = 0, example = "";
+        const re = new RegExp(f.src, "gi");
+        for (const t of masked) {
+            for (const m of t.matchAll(re)) { count++; if (!example) example = m[0]; }
+        }
+        if (count >= need) out.push({ label: f.label, count, src: f.src, example });
+    }
+
+    // 2) discovered shapes: content words → "~" (+ their Korean ending), function words kept
+    const agg = new Map();   // shape -> { count, fillers:Set, example }
+    for (const t of masked) {
+        for (const surf of tokenizeSentences(t)) {
+            const units = surf.map(tok => {
+                const stem = stripKoSuffix(tok);
+                if (stop.has(tok) || stop.has(stem) || !isKoContentWord(stem, stop)) {
+                    return { shape: tok, star: false, info: !FRAME_TRIVIAL.has(tok) && !/^\d+$/.test(tok), lit: !FRAME_TRIVIAL.has(tok) && !/^\d+$/.test(tok) };
+                }
+                const suf = isHangulToken(tok) ? tok.slice(stem.length) : "";
+                return { shape: "~" + suf, star: true, info: suf.length >= 2, lit: false, word: stem };
+            });
+            for (let n = 2; n <= 4; n++) {
+                for (let i = 0; i + n <= units.length; i++) {
+                    const g = units.slice(i, i + n);
+                    if (!g[0].info || !g[n - 1].info) continue;
+                    if (!g.some(u => u.star) || !g.some(u => u.lit)) continue;
+                    if (g.filter(u => u.info).length < 2) continue;
+                    const key = g.map(u => u.shape).join(" ");
+                    let e = agg.get(key);
+                    if (!e) { e = { count: 0, fillers: new Set(), example: surf.slice(i, i + n).join(" "), n }; agg.set(key, e); }
+                    e.count++;
+                    e.fillers.add(g.filter(u => u.star).map(u => u.word).join("|"));
+                }
+            }
+        }
+    }
+    const found = [...agg.entries()]
+        .filter(([, e]) => e.count >= need && e.fillers.size >= Math.max(2, Math.ceil(e.count * 0.5)))
+        .sort((a, b) => b[1].n - a[1].n || b[1].count - a[1].count);
+    const kept = [];
+    for (const [key, e] of found) {
+        // a shorter shape that is just a slice of a longer kept one adds nothing
+        if (kept.some(k => (" " + k.label + " ").includes(" " + key + " ") && e.count <= k.count * 1.3)) continue;
+        // already represented by a catalogue frame ("아니라 ~었다" ⊂ "~가 아니라 ~였다")
+        const lits = key.split(" ").filter(t => !t.startsWith("~"));
+        if (out.some(c => { const lab = c.label.split(/[\s,]+/); return lits.every(l => lab.includes(l)); })) continue;
+        kept.push({ label: key, count: e.count, src: frameShapeToRegexSource(key), example: e.example });
+    }
+    out.push(...kept);
+
+    const allowed = mergedAllowed();
+    const banned = mergedBanned();
+    return out
+        .filter(f => !allowed.includes(normalizePhrase(f.label)) && !banned.includes(`/${f.src}/`))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 20);
 }
 
 // Injection lists, split by source: manual banned (strict) vs auto-detected
@@ -616,7 +750,9 @@ function injectionLists(cap) {
         }
     };
     const banned = [];
-    collect(mergedBanned(), banned);
+    // Regex bans are enforced by the rewrite step only — a raw pattern in the
+    // prompt would just confuse the model.
+    collect(mergedBanned().filter(p => !isRegexPhrase(p)), banned);
     const slop = [];
     collect(rankSlop().map(x => x.phrase), slop);
     if (!cap) return { banned, slop };
@@ -764,8 +900,22 @@ function dominantScript(text) {
 }
 
 // REWRITE mode: paraphrase the whole passage, keeping meaning + emotional direction.
+// Phrases as shown to the model: a regex ban is replaced by the text it actually
+// matched in the passage (the pattern itself means nothing to the model).
+function phrasesForPrompt(target, phrases) {
+    const out = [];
+    const push = (v) => { const t = String(v).trim().replace(/\s+/g, " "); if (t && !out.includes(t)) out.push(t); };
+    for (const p of phrases) {
+        const src = regexPhraseSource(p);
+        if (src === null) { push(p); continue; }
+        try { for (const m of String(target).matchAll(new RegExp(src, "gi"))) { if (m[0]) push(m[0]); } }
+        catch { /* skip */ }
+    }
+    return out.length ? out : phrases.filter(p => !isRegexPhrase(p));
+}
+
 function buildRewritePrompt(before, target, after, phrases) {
-    const banList = phrases.map(p => `"${p}"`).join(", ");
+    const banList = phrasesForPrompt(target, phrases).map(p => `"${p}"`).join(", ");
     const ctxBefore = before.slice(-400).trim().replace(/[\r\n]+/g, " ");
     const ctxAfter = after.slice(0, 200).trim().replace(/[\r\n]+/g, " ");
     const targetLine = target.trim().replace(/[\r\n]+/g, " ");
@@ -1174,14 +1324,24 @@ async function rerollSurgically(c, mesId, phrases, minPos = 0) {
     // multiple banned phrases sat nearby, giving the model a huge span to rewrite
     // and causing sentence-count explosions.
     const { start, end } = sentenceBoundsAt(mtext, pos);
+    return rewriteSpan(c, mesId, { text, mtext, ph }, start, end, phrases);
+}
+
+// Rewrite mtext[start, end) (sentinel space) of message `mesId` so it no longer
+// uses `phrases`, then splice it back. Shared by the auto-reroll loop and the
+// manual "rewrite this selection" action. Returns { changed, sentEnd, hit } where
+// `hit` lists the phrases that were actually present in the span.
+async function rewriteSpan(c, mesId, { text, mtext, ph }, start, end, phrases) {
+    const cur = c.chat[mesId];
     const before = mtext.slice(0, start);
     const target = mtext.slice(start, end);
     const after = mtext.slice(end);
     // Ignore markers when checking for actual prose to rewrite.
     if (!target.replace(SENTINEL_RE, "").trim()) return { changed: false, sentEnd: end };
+    const hit = phrases.filter(p => { const re = buildPhraseRegex([p]); return !!re && re.test(target); });
 
     const newTarget = await rewriteFull(c, before, target, after, phrases);
-    if (newTarget === null) return { changed: false, sentEnd: end };
+    if (newTarget === null) return { changed: false, sentEnd: end, hit };
 
     // The model MUST keep every protected marker that was in the target, untouched
     // and in the same count. If it dropped, duplicated, or invented one, restoring
@@ -1191,7 +1351,7 @@ async function rerollSurgically(c, mesId, phrases, minPos = 0) {
         const inReply = newTarget.split(tok).length - 1;
         if (inTarget !== inReply) {
             console.warn(`[SlopKiller] 리롤이 보호 마커(${tok})를 변형함 (${inTarget}→${inReply}) — 폐기`);
-            return { changed: false, sentEnd: end };
+            return { changed: false, sentEnd: end, hit };
         }
     }
 
@@ -1220,7 +1380,7 @@ async function rerollSurgically(c, mesId, phrases, minPos = 0) {
     const regionSig = (t) => ignoredRegions(t).map(([a, b]) => t.slice(a, b)).sort().join("");
     if (regionSig(text) !== regionSig(newText)) {
         console.warn("[SlopKiller] 리롤 결과가 제외 영역(상태창)을 건드림 — 폐기");
-        return { changed: false, sentEnd: end };
+        return { changed: false, sentEnd: end, hit };
     }
 
     cur.mes = newText;
@@ -1232,14 +1392,129 @@ async function rerollSurgically(c, mesId, phrases, minPos = 0) {
     try { await c.eventSource?.emit?.(c.event_types?.MESSAGE_UPDATED ?? "message_updated", mesId); }
     catch (e) { console.warn("[SlopKiller] MESSAGE_UPDATED emit 실패:", e?.message ?? e); }
     await c.saveChat();
-    return { changed: true, sentEnd: start + newTarget.length };
+    return { changed: true, sentEnd: start + newTarget.length, hit };
+}
+
+// ---- Stats (per character): how often banned phrases were caught / rewritten ----
+function statsFor(name) {
+    const s = getSettings();
+    if (!s.stats || typeof s.stats !== "object") s.stats = {};
+    if (!name) return null;
+    let st = s.stats[name];
+    if (!st || typeof st !== "object") st = s.stats[name] = {};
+    if (!st.since) st.since = Date.now();
+    st.replies = st.replies || 0;
+    st.hitReplies = st.hitReplies || 0;
+    if (!st.phrases || typeof st.phrases !== "object") st.phrases = {};
+    return st;
+}
+
+function statsBump(st, phrase, field, by = 1) {
+    const e = st.phrases[phrase] || (st.phrases[phrase] = { c: 0, f: 0, s: 0 });
+    e[field] = (e[field] || 0) + by;
+}
+
+// Keep the table bounded: drop the least-caught phrases beyond 300 entries.
+function statsTrim(st) {
+    const keys = Object.keys(st.phrases);
+    if (keys.length <= 300) return;
+    keys.sort((a, b) => (st.phrases[b].c + st.phrases[b].f) - (st.phrases[a].c + st.phrases[a].f));
+    for (const k of keys.slice(300)) delete st.phrases[k];
+}
+
+const _statsSeen = new Set();   // replies already counted this session
+
+// Count one freshly generated reply: which banned phrases it contained, how often.
+function statsRecordReply(mesId, msg, phrases) {
+    try {
+        if (!getSettings().statsEnabled) return;
+        const key = `${ctx().chatId ?? ""}|${mesId}|${msg.swipe_id ?? 0}|${msg.mes.length}`;
+        if (_statsSeen.has(key)) return;
+        _statsSeen.add(key);
+        const st = statsFor(getCurrentCharName());
+        if (!st) return;
+        st.replies++;
+        const text = maskIgnored(msg.mes);
+        let any = false;
+        for (const p of phrases) {
+            const re = buildPhraseRegex([p]);
+            const n = re ? (text.match(re) || []).length : 0;
+            if (n > 0) { statsBump(st, p, "c", n); any = true; }
+        }
+        if (any) st.hitReplies++;
+        statsTrim(st);
+        save();
+        renderStats();
+    } catch (err) { console.warn("[SlopKiller] 통계 기록 실패:", err); }
+}
+
+function statsRecordRewrite(hit, field) {
+    try {
+        if (!getSettings().statsEnabled || !hit?.length) return;
+        const st = statsFor(getCurrentCharName());
+        if (!st) return;
+        for (const p of hit) statsBump(st, p, field);
+        save();
+    } catch { /* stats are best-effort */ }
+}
+
+// Clean one message: rewrite every sentence that contains one of `phrases`, one
+// at a time, until none is left (or the model keeps refusing a spot).
+// Returns { fixed, skipped }. Caller must hold _rerollBusy.
+async function rerollLoop(c, mesId, phrases, retryBudget) {
+    // HARD_CAP is an absolute ceiling on LLM calls per message so a reply that is
+    // dense with banned phrases can't trigger a runaway loop. It is intentionally
+    // generous — we want to clean the WHOLE message, not stop at rerollMax.
+    const HARD_CAP = 50;
+    let calls = _rerollCount.get(mesId) || 0;
+    let fails = 0;
+    let fixed = 0;
+    let skipped = 0;   // spots the model kept refusing to fix (skipped after retries)
+    let floor = 0;     // char offset — occurrences before this were given up on, skip them
+    while (calls < HARD_CAP) {
+        const cur = c.chat[mesId];
+        // Use sentinel space so `floor`/`sentEnd` offsets are consistent with
+        // rerollSurgically (which also locates sentences in sentinel space).
+        if (!cur || earliestBannedPos(maskWithSentinels(cur.mes).mtext, phrases, floor) < 0) {
+            console.log("[SlopKiller] 금지 표현 제거 완료 (남은 구간 없음)");
+            break;
+        }
+        calls++;
+        _rerollCount.set(mesId, calls);
+        console.log(`[SlopKiller] rerollSurgically 호출 중... (call ${calls}, floor=${floor}, 연속실패 ${fails}/${retryBudget})`);
+        const r = await rerollSurgically(c, mesId, phrases, floor);
+        if (r.done) { console.log("[SlopKiller] 금지 표현 제거 완료"); break; }
+        if (r.changed) {
+            fixed++;
+            fails = 0;   // progress → the fixed sentence is now clean, keep going from floor
+            statsRecordRewrite(r.hit, "f");
+        } else {
+            fails++;     // stuck on this sentence (validation keeps failing)
+            if (fails >= retryBudget) {
+                // The model refuses to fix THIS spot — skip past it and still try the
+                // remaining occurrences instead of abandoning the whole message.
+                console.log(`[SlopKiller] 한 구간 ${retryBudget}회 실패 — 건너뛰고 다음 구간으로 (floor→${r.sentEnd})`);
+                floor = Math.max(floor + 1, r.sentEnd);
+                fails = 0;
+                skipped++;
+                statsRecordRewrite(r.hit, "s");
+            }
+        }
+    }
+    return { fixed, skipped };
+}
+
+function reportRerollResult(fixed, skipped) {
+    if (skipped > 0) {
+        toastr?.warning?.(`금지 표현 ${fixed}개 제거 · ${skipped}개는 모델이 끝까지 거부함`);
+    } else if (fixed > 0) {
+        toastr?.success?.(`금지 표현 ${fixed}개 제거됨`);
+    }
 }
 
 async function maybeReroll(rawId) {
     const s = getSettings();
     if (!s.enabled) { console.log(`[SlopKiller] maybeReroll(${rawId}) 스킵: 확장 비활성`); return; }
-    if (!s.autoReroll) { console.log(`[SlopKiller] maybeReroll(${rawId}) 스킵: 자동 리롤 OFF`); return; }
-    if (_rerollBusy) { console.log(`[SlopKiller] maybeReroll(${rawId}) 스킵: 이미 리롤 진행 중`); return; }
 
     const mesId = Number(rawId);
     const c = ctx();
@@ -1252,15 +1527,15 @@ async function maybeReroll(rawId) {
     if (msg.is_user || msg.is_system) { console.log(`[SlopKiller] maybeReroll(${mesId}) 스킵: 유저/시스템 메시지`); return; }
 
     const phrases = mergedBanned();
+    // Stats count every fresh reply, whether or not auto-reroll is on.
+    if (typeof msg.mes === "string") statsRecordReply(mesId, msg, phrases);
+
+    if (!s.autoReroll) { console.log(`[SlopKiller] maybeReroll(${rawId}) 스킵: 자동 리롤 OFF`); return; }
+    if (_rerollBusy) { console.log(`[SlopKiller] maybeReroll(${rawId}) 스킵: 이미 리롤 진행 중`); return; }
     if (phrases.length === 0) { console.log(`[SlopKiller] maybeReroll(${mesId}) 스킵: 금지어 없음`); return; }
     if (earliestBannedPos(maskWithSentinels(msg.mes).mtext, phrases) < 0) { console.log(`[SlopKiller] maybeReroll(${mesId}) 스킵: 메시지에 금지 표현 없음(제외 영역 밖)`); return; }
 
-    // HARD_CAP is an absolute ceiling on LLM calls per message so a reply that is
-    // dense with banned phrases can't trigger a runaway loop. It is intentionally
-    // generous — we want to clean the WHOLE message, not stop at rerollMax.
-    const HARD_CAP = 50;
-    const startCalls = _rerollCount.get(mesId) || 0;
-    if (startCalls >= HARD_CAP) { console.log(`[SlopKiller] maybeReroll(${mesId}) 스킵: 호출 상한 도달 (${startCalls}/${HARD_CAP})`); return; }
+    if ((_rerollCount.get(mesId) || 0) >= 50) { console.log(`[SlopKiller] maybeReroll(${mesId}) 스킵: 호출 상한 도달`); return; }
 
     // rerollMax (slider) = how many times to RETRY when a rewrite fails validation
     // on the SAME spot before giving up on it. Distinct banned occurrences are each
@@ -1270,50 +1545,98 @@ async function maybeReroll(rawId) {
 
     console.log(`[SlopKiller] 자동 리롤 시작: mesId=${mesId}, 재시도 한도=${retryBudget}/구간`);
     _rerollBusy = true;
-    let calls = startCalls;
-    let fails = 0;
-    let fixed = 0;
-    let skipped = 0;   // spots the model kept refusing to fix (skipped after retries)
-    let floor = 0;   // char offset — occurrences before this were given up on, skip them
+    let res = { fixed: 0, skipped: 0 };
     try {
-        while (calls < HARD_CAP) {
-            const cur = c.chat[mesId];
-            // Use sentinel space so `floor`/`sentEnd` offsets are consistent with
-            // rerollSurgically (which also locates sentences in sentinel space).
-            if (!cur || earliestBannedPos(maskWithSentinels(cur.mes).mtext, phrases, floor) < 0) {
-                console.log("[SlopKiller] 금지 표현 제거 완료 (남은 구간 없음)");
-                break;
-            }
-            calls++;
-            _rerollCount.set(mesId, calls);
-            console.log(`[SlopKiller] rerollSurgically 호출 중... (call ${calls}, floor=${floor}, 연속실패 ${fails}/${retryBudget})`);
-            const r = await rerollSurgically(c, mesId, phrases, floor);
-            if (r.done) { console.log("[SlopKiller] 금지 표현 제거 완료"); break; }
-            if (r.changed) {
-                fixed++;
-                fails = 0;   // progress → the fixed sentence is now clean, keep going from floor
-            } else {
-                fails++;     // stuck on this sentence (validation keeps failing)
-                if (fails >= retryBudget) {
-                    // The model refuses to fix THIS spot — skip past it and still try the
-                    // remaining occurrences instead of abandoning the whole message.
-                    console.log(`[SlopKiller] 한 구간 ${retryBudget}회 실패 — 건너뛰고 다음 구간으로 (floor→${r.sentEnd})`);
-                    floor = Math.max(floor + 1, r.sentEnd);
-                    fails = 0;
-                    skipped++;
-                }
-            }
-        }
+        res = await rerollLoop(c, mesId, phrases, retryBudget);
     } catch (err) {
         console.error("[SlopKiller] auto-reroll error:", err);
     } finally {
         _rerollBusy = false;
         refreshAllHighlights();
-        if (skipped > 0) {
-            toastr?.warning?.(`금지 표현 ${fixed}개 제거 · ${skipped}개는 모델이 끝까지 거부함`);
-        } else if (fixed > 0) {
-            toastr?.success?.(`금지 표현 ${fixed}개 제거됨`);
+        reportRerollResult(res.fixed, res.skipped);
+        renderStats();
+    }
+}
+
+// ---- Manual rewrite -------------------------------------------------
+// Message button: rewrite every sentence of ONE message that contains a banned
+// phrase or a currently-detected repeated phrase (works with auto-reroll off).
+async function manualRewriteMessage(rawId) {
+    const s = getSettings();
+    const mesId = Number(rawId);
+    const c = ctx();
+    const msg = c.chat?.[mesId];
+    if (!msg || msg.is_user || msg.is_system || typeof msg.mes !== "string") return;
+    if (_rerollBusy) { toastr?.info?.("이미 다시 쓰는 중입니다"); return; }
+    const phrases = highlightPhrases();
+    if (!phrases.length || earliestBannedPos(maskWithSentinels(msg.mes).mtext, phrases) < 0) {
+        toastr?.info?.("이 메시지에는 다시 쓸 반복 표현이 없습니다. 고치고 싶은 부분을 드래그해서 '다시쓰기'를 누르세요.");
+        return;
+    }
+    _rerollBusy = true;
+    _rerollCount.delete(mesId);
+    toastr?.info?.("반복 표현을 다시 쓰는 중…");
+    let res = { fixed: 0, skipped: 0 };
+    try {
+        res = await rerollLoop(c, mesId, phrases, Math.max(1, s.rerollMax));
+    } catch (err) {
+        console.error("[SlopKiller] manual rewrite error:", err);
+    } finally {
+        _rerollBusy = false;
+        refreshAllHighlights();
+        if (res.fixed === 0 && res.skipped === 0) toastr?.warning?.("다시 쓰지 못했습니다");
+        else reportRerollResult(res.fixed, res.skipped);
+        renderPanel();
+    }
+}
+
+// Find drag-selected (rendered) text inside the raw message: whitespace and
+// markdown marks (* _ ~ `) between words may differ from what the DOM shows.
+function locateSelection(mtext, selText) {
+    const toks = String(selText).trim().split(/\s+/).filter(Boolean);
+    if (!toks.length) return null;
+    const exact = mtext.indexOf(String(selText).trim());
+    if (exact >= 0) return { start: exact, end: exact + String(selText).trim().length };
+    try {
+        const re = new RegExp(toks.map(escapeRe).join("[\\s*_~`]+"));
+        const m = re.exec(mtext);
+        return m ? { start: m.index, end: m.index + m[0].length } : null;
+    } catch { return null; }
+}
+
+// Drag popup: rewrite just the sentence(s) holding the selected text.
+async function manualRewriteSelection(rawId, selText) {
+    const s = getSettings();
+    const mesId = Number(rawId);
+    const c = ctx();
+    const msg = c.chat?.[mesId];
+    if (!msg || msg.is_user || msg.is_system || typeof msg.mes !== "string") return;
+    if (_rerollBusy) { toastr?.info?.("이미 다시 쓰는 중입니다"); return; }
+    _rerollBusy = true;
+    toastr?.info?.("선택한 부분을 다시 쓰는 중…");
+    let changed = false, found = true;
+    try {
+        const tries = Math.max(1, s.rerollMax);
+        for (let i = 0; i < tries && !changed; i++) {
+            const text = c.chat[mesId].mes;
+            const { mtext, ph } = maskWithSentinels(text);
+            const loc = locateSelection(mtext, selText);
+            if (!loc) { found = false; break; }
+            const start = sentenceBoundsAt(mtext, loc.start).start;
+            const end = sentenceBoundsAt(mtext, Math.max(loc.start, loc.end - 1)).end;
+            const phrase = mtext.slice(loc.start, loc.end).replace(SENTINEL_RE, " ").trim();
+            if (!phrase) { found = false; break; }
+            const r = await rewriteSpan(c, mesId, { text, mtext, ph }, start, end, [phrase]);
+            changed = !!r.changed;
         }
+    } catch (err) {
+        console.error("[SlopKiller] selection rewrite error:", err);
+    } finally {
+        _rerollBusy = false;
+        refreshAllHighlights();
+        if (!found) toastr?.warning?.("원문에서 선택한 부분을 찾지 못했습니다 (상태창 안쪽이거나 서식이 섞인 부분일 수 있어요)");
+        else if (changed) toastr?.success?.("다시 썼습니다");
+        else toastr?.warning?.("다시 쓰지 못했습니다");
     }
 }
 
@@ -1373,6 +1696,8 @@ const KO_SUFFIX_ALT = KO_SUFFIXES.map(escapeRe).join("|");
 // "그녀는 미소지었다" also catches "그녀가 미소지으며", "그녀 미소지", etc.
 // Non-Hangul tokens are escaped literally (English behavior unchanged).
 function expandPhraseForKo(phrase) {
+    const src = regexPhraseSource(phrase);
+    if (src !== null) return `(?:${src})`;
     return phrase.trim().split(/\s+/).map(tok => {
         if (!isHangulToken(tok)) return escapeRe(tok);
         const stem = stripKoSuffix(tok);
@@ -1561,6 +1886,7 @@ function phraseMove(fromScope, toScope, kind, p) {
 // always reuse the core noun/verb stem ("허리 잡고" → "허리 붙잡고", "허리에 손을"),
 // so word-overlap is a reliable signal without needing LLM calls.
 function findSimilarPhrases(bannedPhrase) {
+    if (isRegexPhrase(bannedPhrase)) return [];
     const stop = effectiveStopwords();
     const phrase = normalizePhrase(bannedPhrase);
     const bannedTokens = phrase.split(/\s+/).filter(Boolean);
@@ -1765,6 +2091,7 @@ function buildPanel() {
                     <button class="sk_tab_btn" data-tab="global">글로벌</button>
                     <button class="sk_tab_btn" data-tab="detect">감지</button>
                     <button class="sk_tab_btn" data-tab="settings">설정</button>
+                    <button class="sk_tab_btn" data-tab="stats">통계</button>
                 </div>
 
                 <!-- 금지어 (캐릭터별) -->
@@ -1773,11 +2100,16 @@ function buildPanel() {
                     <label>💡 기본형 하나로 AI가 우회 생성하는 조사·어미 변형까지 모두 차단합니다. 한국어 감지 시 잘려 보이는 것이 정상입니다.</label>
                     <p class="sk_hint">자주 반복된 표현입니다 (많은 순). <i class="fa-solid fa-ban sk_ic_ban"></i> 누르면 금지어로 추가 · <i class="fa-solid fa-check sk_ic_allow"></i> 누르면 반복 아님으로 제외</p>
                     <div id="sk_ranking" class="sk_ranking"></div>
+                    <div id="sk_frames_wrap" hidden>
+                        <label>문장 틀 반복</label>
+                        <p class="sk_hint">단어는 달라도 같은 틀로 반복되는 문장입니다. ~ 자리에는 매번 다른 말이 들어갑니다. <i class="fa-solid fa-ban sk_ic_ban"></i> 누르면 정규식 금지어로 추가 · <i class="fa-solid fa-check sk_ic_allow"></i> 누르면 제외</p>
+                        <div id="sk_frames" class="sk_ranking"></div>
+                    </div>
                     <button id="sk_rescan" class="menu_button sk_rescan_btn">다시 스캔</button>
 
                     <hr>
                     <h4><i class="fa-solid fa-ban sk_h4_icon"></i>등록된 금지어</h4>
-                    <p class="sk_hint">위 목록에서 <i class="fa-solid fa-ban sk_ic_ban"></i>를 누르거나, 아래에 직접 입력해 추가할 수 있습니다.</p>
+                    <p class="sk_hint">위 목록에서 <i class="fa-solid fa-ban sk_ic_ban"></i>를 누르거나, 아래에 직접 입력해 추가할 수 있습니다. <code>/패턴/</code>처럼 슬래시로 감싸면 정규식 금지어가 됩니다 (예: <code>/마치 .{1,20}처럼/</code>).</p>
                     <div class="sk_ban_row">
                         <input id="sk_ban_input" type="text" class="text_pole" placeholder="금지할 표현 입력">
                         <button id="sk_ban_add" class="menu_button">추가</button>
@@ -1805,7 +2137,7 @@ function buildPanel() {
                 <!-- 글로벌 -->
                 <div class="sk_tab_panel" data-tab="global" hidden>
                     <h4><i class="fa-solid fa-earth-americas sk_h4_icon"></i>글로벌 금지어</h4>
-                    <p class="sk_hint">모든 캐릭터에 적용됩니다. 캐릭터별 금지어와 합쳐서 동작합니다. ▼ 누르면 현재 캐릭터로 옮깁니다.</p>
+                    <p class="sk_hint">모든 캐릭터에 적용됩니다. 캐릭터별 금지어와 합쳐서 동작합니다. ▼ 누르면 현재 캐릭터로 옮깁니다. <code>/패턴/</code>으로 감싸면 정규식 금지어가 됩니다.</p>
                     <div class="sk_ban_row">
                         <input id="sk_global_ban_input" type="text" class="text_pole" placeholder="글로벌 금지어 입력">
                         <button id="sk_global_ban_add" class="menu_button">추가</button>
@@ -1977,6 +2309,11 @@ function buildPanel() {
                         <span>텍스트 드래그로 금지어 추가</span>
                     </label>
                     <p class="sk_hint">모바일·PC에서 메시지 일부를 선택하면 바로 금지어로 추가할 수 있는 버튼이 뜹니다. 상태창처럼 감지에서 빼고 싶은 부분은 선택한 뒤 "제외"를 누르면 정규식을 만들어 보여줍니다. 네이티브 복사 기능과 함께 동작합니다.</p>
+                    <label class="checkbox_label">
+                        <input id="sk_mesRewriteButton" type="checkbox" ${s.mesRewriteButton ? "checked" : ""}>
+                        <span>메시지에 다시쓰기 버튼 표시</span>
+                    </label>
+                    <p class="sk_hint">AI 메시지의 버튼 줄에 <i class="fa-solid fa-eraser"></i> 버튼이 생깁니다. 누르면 그 메시지 안의 금지어·반복 표현 문장을 다시 씁니다 (자동 리롤이 꺼져 있어도 동작). 일부만 고치려면 드래그한 뒤 "다시쓰기"를 누르세요.</p>
 
                     <hr>
                     <h4><i class="fa-solid fa-highlighter sk_h4_icon"></i>하이라이트</h4>
@@ -1993,6 +2330,19 @@ function buildPanel() {
                     <div class="sk_color_chips">
                         ${PASTEL_CHIPS.map(c => `<button class="sk_color_chip" data-color="${c}" style="background:${c}" title="${c}"></button>`).join("")}
                     </div>
+                </div>
+
+                <!-- 통계 -->
+                <div class="sk_tab_panel" data-tab="stats" hidden>
+                    <h4><i class="fa-solid fa-chart-column sk_h4_icon"></i>반복 통계: <span id="sk_stats_char" class="sk_charname"></span></h4>
+                    <label class="checkbox_label">
+                        <input id="sk_statsEnabled" type="checkbox" ${s.statsEnabled ? "checked" : ""}>
+                        <span>통계 기록</span>
+                    </label>
+                    <p class="sk_hint">새로 생성된 답변에서 금지어가 걸린 횟수와, 그 문장을 다시 쓴 횟수를 캐릭터별로 셉니다.</p>
+                    <div id="sk_stats_summary" class="sk_stats_summary"></div>
+                    <div id="sk_stats_list" class="sk_ranking"></div>
+                    <button id="sk_stats_reset" class="menu_button sk_rescan_btn">이 캐릭터 통계 지우기</button>
                 </div>
 
         </div>
@@ -2389,6 +2739,14 @@ function bindPanel() {
     bindSlider("sk_rerollMax",           "rerollMax");
     bindRewriteApi();
     bindCheckbox("sk_dragToBan",        "dragToBan");
+    bindCheckbox("sk_mesRewriteButton", "mesRewriteButton", applyMesButtonVisibility);
+    bindCheckbox("sk_statsEnabled",     "statsEnabled");
+    document.getElementById("sk_stats_reset")?.addEventListener("click", () => {
+        const name = getCurrentCharName();
+        if (!name) return;
+        delete getSettings().stats?.[name];
+        save(); renderStats();
+    });
     bindCheckbox("sk_highlightEnabled", "highlightEnabled", refreshAllHighlights);
 
     bindColorPicker();
@@ -2424,8 +2782,65 @@ function bindPanel() {
 
 function renderPanel() {
     renderRanking();
+    renderFrames();
     renderChips();
     renderDetectLists();
+    renderStats();
+}
+
+// Repeated sentence frames — ban adds a regex ban, allow hides the frame.
+function renderFrames() {
+    const wrap = document.getElementById("sk_frames_wrap");
+    const box = document.getElementById("sk_frames");
+    if (!wrap || !box) return;
+    let list = [];
+    if (getCurrentCharName()) {
+        try { list = detectFrames(); } catch (err) { console.warn("[SlopKiller] 문장 틀 감지 실패:", err); }
+    }
+    wrap.hidden = list.length === 0;
+    box.innerHTML = list.map(f => `
+        <div class="sk_rank_row">
+            <span class="sk_rank_count">×${f.count}</span>
+            <span class="sk_rank_phrase" title="${escapeHtml("예: " + f.example)}">${escapeHtml(f.label)}</span>
+            <button class="menu_button sk_ban_btn" data-p="${escapeHtml("/" + f.src + "/")}" title="정규식 금지어로 추가"><i class="fa-solid fa-ban sk_ic_ban"></i></button>
+            <button class="menu_button sk_allow_btn" data-p="${escapeHtml(f.label)}" title="반복 아님으로 제외"><i class="fa-solid fa-check sk_ic_allow"></i></button>
+        </div>`).join("");
+    box.querySelectorAll(".sk_ban_btn").forEach(b =>
+        b.addEventListener("click", () => addBanned(b.dataset.p)));
+    box.querySelectorAll(".sk_allow_btn").forEach(b =>
+        b.addEventListener("click", () => addAllowed(b.dataset.p)));
+}
+
+function renderStats() {
+    const box = document.getElementById("sk_stats_list");
+    const sum = document.getElementById("sk_stats_summary");
+    if (!box || !sum) return;
+    const name = getCurrentCharName();
+    const nameEl = document.getElementById("sk_stats_char");
+    if (nameEl) nameEl.textContent = name || "(선택 안 됨)";
+    const st = name ? getSettings().stats?.[name] : null;
+    if (!st || !st.replies) {
+        sum.textContent = "";
+        box.innerHTML = `<div class="sk_hint">아직 기록이 없습니다. 새 답변이 생성되면 여기에 쌓입니다.</div>`;
+        return;
+    }
+    const rows = Object.entries(st.phrases || {})
+        .map(([p, e]) => ({ p, c: e.c || 0, f: e.f || 0, s: e.s || 0 }))
+        .sort((a, b) => b.c - a.c || b.f - a.f);
+    const tot = rows.reduce((a, r) => ({ c: a.c + r.c, f: a.f + r.f, s: a.s + r.s }), { c: 0, f: 0, s: 0 });
+    const pct = Math.round((st.hitReplies || 0) / st.replies * 100);
+    const since = new Date(st.since || Date.now());
+    const sinceStr = `${since.getFullYear()}.${since.getMonth() + 1}.${since.getDate()}`;
+    sum.textContent = `${sinceStr}부터 · 답변 ${st.replies}개 중 ${st.hitReplies || 0}개(${pct}%)에서 걸림 · 걸림 ${tot.c}회 · 다시 씀 ${tot.f}회` +
+        (tot.s ? ` · 모델 거부 ${tot.s}회` : "");
+    box.innerHTML = rows.length
+        ? rows.slice(0, 60).map(r => `
+        <div class="sk_rank_row">
+            <span class="sk_rank_count">×${r.c}</span>
+            <span class="sk_rank_phrase" title="${escapeHtml(r.p)}">${escapeHtml(r.p)}</span>
+            <span class="sk_stats_fixed">다시 씀 ${r.f}${r.s ? ` · 거부 ${r.s}` : ""}</span>
+        </div>`).join("")
+        : `<div class="sk_hint">걸린 금지어가 없습니다.</div>`;
 }
 
 function renderRanking() {
@@ -2739,7 +3154,7 @@ function showCtxMenu(x, y, phrase, mode = "tap", opts = {}) {
     if (!phrase) return;
     const canBan = opts.canBan !== false;
     const ignorePattern = opts.ignorePattern || "";
-    if (!canBan && !ignorePattern) return;
+    if (!canBan && !ignorePattern && !opts.rewrite) return;
 
     const menu = document.createElement("div");
     menu.className = "sk_ctx_menu";
@@ -2747,6 +3162,7 @@ function showCtxMenu(x, y, phrase, mode = "tap", opts = {}) {
         <span class="sk_ctx_phrase">"${escapeHtml(phrase)}"</span>
         ${canBan ? '<button class="sk_ctx_btn sk_ctx_ban">추가</button>' : ""}
         ${ignorePattern ? '<button class="sk_ctx_btn sk_ctx_ignore">제외</button>' : ""}
+        ${opts.rewrite ? '<button class="sk_ctx_btn sk_ctx_rewrite">다시쓰기</button>' : ""}
     `;
     document.body.appendChild(menu);
     _ctxMenu = menu;
@@ -2761,6 +3177,12 @@ function showCtxMenu(x, y, phrase, mode = "tap", opts = {}) {
     });
     menu.querySelector(".sk_ctx_ignore")?.addEventListener("click", () => {
         showIgnoreEditMenu(x, y, ignorePattern);
+    });
+    menu.querySelector(".sk_ctx_rewrite")?.addEventListener("click", () => {
+        const { mesId, text } = opts.rewrite;
+        hideCtxMenu();
+        window.getSelection()?.removeAllRanges?.();
+        manualRewriteSelection(mesId, text);
     });
 
     // 탭 팝업만 바깥클릭으로 닫음. 선택 팝업은 selectionchange가 관리.
@@ -2841,12 +3263,42 @@ function initChatContextMenu() {
                 {
                     canBan: text.length <= 120,   // 긴 선택은 금지어가 아니라 제외 영역용
                     ignorePattern: ignorePatternForSelection(range, rawSel, mes),
+                    // 한두 문장 정도만 — 긴 선택은 모델이 통째로 다시 쓰기엔 위험
+                    rewrite: (text.length >= 2 && text.length <= 300 && mes.getAttribute("mesid") !== null)
+                        ? { mesId: Number(mes.getAttribute("mesid")), text: rawSel }
+                        : null,
                 }
             );
         }, 80);
     });
 
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideCtxMenu(); });
+}
+
+// Per-message "rewrite repeated phrases" button, added to ST's message button row
+// (the template covers future messages, the loop covers ones already rendered).
+const MES_BTN_HTML = '<div title="반복 표현 다시쓰기" class="mes_button sk_mes_rewrite fa-solid fa-eraser"></div>';
+function addMesButtons() {
+    const tpl = document.querySelector("#message_template .mes_buttons .extraMesButtons");
+    if (tpl && !tpl.querySelector(".sk_mes_rewrite")) tpl.insertAdjacentHTML("beforeend", MES_BTN_HTML);
+    document.querySelectorAll("#chat .mes .mes_buttons .extraMesButtons").forEach(el => {
+        if (!el.querySelector(".sk_mes_rewrite")) el.insertAdjacentHTML("beforeend", MES_BTN_HTML);
+    });
+}
+function applyMesButtonVisibility() {
+    document.body.classList.toggle("sk_hide_mes_btn", !getSettings().mesRewriteButton);
+}
+function initMesButtons() {
+    addMesButtons();
+    applyMesButtonVisibility();
+    document.addEventListener("click", (e) => {
+        const btn = e.target?.closest?.(".sk_mes_rewrite");
+        if (!btn) return;
+        const mes = btn.closest(".mes");
+        const id = mes?.getAttribute("mesid");
+        if (id === null || id === undefined) return;
+        manualRewriteMessage(id);
+    });
 }
 
 // ====================================================================
@@ -2899,6 +3351,7 @@ jQuery(() => {
         buildPanel();
         applyTheme();
         initChatContextMenu();
+        initMesButtons();
         addWandButton();
 
         // Escape closes the window (unless typing in a field).
@@ -2935,6 +3388,7 @@ jQuery(() => {
         eventSource.on(event_types.MESSAGE_SWIPED, () => renderRanking());
         eventSource.on(event_types.CHAT_CHANGED, () => {
             _rerollCount.clear();
+            setTimeout(addMesButtons, 300);
             renderPanel();
             setTimeout(refreshAllHighlights, 300);
         });
