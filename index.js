@@ -64,6 +64,8 @@ const DEFAULT_SETTINGS = Object.freeze({
     autoLearnEnabled: false,   // after manual ban, suggest similar n-grams found in chat
     rewriteMode: "rewrite",
     rewriteApiMode: "current",   // which connection runs the rewrite: "current" | "profile" | "custom"
+    rewriteCurrentModel: "",     // model override for the current connection ("" = connection's own model)
+    rewriteCurrentSource: "",    // chat-completion source the override was picked for
     rewriteProfileId: "",        // Connection Manager profile id (profile mode)
     rewriteProfileModel: "",     // model override for the profile ("" = profile's own model)
     rewriteCustomUrl: "",        // OpenAI-compatible base URL, e.g. https://host/v1 (custom mode)
@@ -828,6 +830,31 @@ function customEndpointFields(s) {
     return out;
 }
 
+// Current connection (Chat Completion only): which oai_settings key holds its
+// model, and which of SillyTavern's own dropdowns lists its models. Returns null
+// for Text Completion etc., where the model cannot be swapped per request.
+function currentModelInfo() {
+    const c = ctx();
+    const oai = c.chatCompletionSettings;
+    if (c.mainApi !== "openai" || !oai) return null;
+    const source = String(oai.chat_completion_source || "");
+    const name = source === "makersuite" ? "google" : source;
+    const key = `${name}_model`;
+    if (!source || !(key in oai)) return null;
+    return { source, key, selectId: `model_${name}_select`, model: String(oai[key] ?? "") };
+}
+
+// Models SillyTavern already loaded from the current connection's endpoint
+// (the same list its API Connections panel shows).
+function readCurrentModels() {
+    const info = currentModelInfo();
+    if (!info) throw new Error("현재 연결이 Chat Completion이 아니라서 모델을 고를 수 없습니다");
+    const sel = document.getElementById(info.selectId);
+    const ids = sel ? [...sel.querySelectorAll("option")].map(o => String(o.value).trim()).filter(Boolean) : [];
+    if (ids.length === 0) throw new Error("모델 목록이 비어 있습니다 (API 연결 패널에서 먼저 연결하세요)");
+    return [...new Set(ids)];
+}
+
 // Connection Manager profiles usable for the rewrite. [] when the built-in
 // Connection Manager extension is disabled or this SillyTavern is too old.
 function getRewriteProfiles() {
@@ -951,6 +978,15 @@ async function generateRewrite(c, prompt, systemPrompt, responseLength) {
         if ("show_thoughts" in oai)    { restore.show_thoughts = oai.show_thoughts;       oai.show_thoughts = false; }
         if ("reasoning_effort" in oai) { restore.reasoning_effort = oai.reasoning_effort; oai.reasoning_effort = "low"; }
         console.log(`[SlopKiller] 추론 임시 억제: show_thoughts=${restore.show_thoughts}→false, reasoning_effort=${restore.reasoning_effort}→low`);
+    }
+    // "현재 연결" 모델 지정: 같은 방식으로 모델 설정만 잠깐 바꿨다가 복원한다.
+    // 고를 때의 소스와 지금 소스가 다르면(연결을 바꿨으면) 적용하지 않는다.
+    const rs = getSettings();
+    const cur = currentModelInfo();
+    if (cur && rs.rewriteCurrentModel && rs.rewriteCurrentSource === cur.source && rs.rewriteCurrentModel !== cur.model) {
+        restore[cur.key] = oai[cur.key];
+        oai[cur.key] = rs.rewriteCurrentModel;
+        console.log(`[SlopKiller] 현재 연결 모델 임시 변경: ${cur.model} → ${rs.rewriteCurrentModel}`);
     }
 
     let raw = "";
@@ -1831,7 +1867,12 @@ function buildPanel() {
                         <option value="custom">커스텀 API</option>
                     </select>
                     <div class="sk_api_block" data-api="current" hidden>
-                        <p class="sk_hint">지금 실리태번에 연결된 API와 모델을 그대로 씁니다. 모델: <b id="sk_rewrite_current_model"></b></p>
+                        <label>모델</label>
+                        <div class="sk_preset_row">
+                            <select id="sk_rewriteCurrentModel" class="text_pole"></select>
+                            <button id="sk_rewriteCurrentModel_fetch" class="menu_button" title="현재 연결의 모델 목록 불러오기">불러오기</button>
+                        </div>
+                        <p class="sk_hint">지금 실리태번에 연결된 API를 그대로 씁니다. 모델을 고르면 다시쓰기 때만 그 모델로 보내고, 채팅 모델은 그대로입니다. (Chat Completion 연결에서만 선택 가능)</p>
                     </div>
                     <div class="sk_api_block" data-api="profile" hidden>
                         <label>프로필</label>
@@ -1980,15 +2021,37 @@ function bindRewriteApi() {
         profSel.value = s.rewriteProfileId || "";
     };
 
+    const curModelSel = $("sk_rewriteCurrentModel");
+    // The override only counts for the source it was picked on.
+    const currentOverride = () => {
+        const info = currentModelInfo();
+        return info && s.rewriteCurrentSource === info.source ? s.rewriteCurrentModel : "";
+    };
+    const renderCurrentModel = (ids = []) => {
+        const info = currentModelInfo();
+        const label = info ? `현재 모델 그대로${info.model ? ` (${info.model})` : ""}` : "(현재 연결 설정을 따름)";
+        fillModels(curModelSel, ids, currentOverride(), ["", label]);
+    };
+    curModelSel.addEventListener("change", () => {
+        s.rewriteCurrentModel = curModelSel.value;
+        s.rewriteCurrentSource = curModelSel.value ? (currentModelInfo()?.source || "") : "";
+        save();
+    });
+    $("sk_rewriteCurrentModel_fetch").addEventListener("click", () => {
+        try {
+            const ids = readCurrentModels();
+            renderCurrentModel(ids);
+            toastr?.success?.(`모델 ${ids.length}개 불러옴`);
+        } catch (err) {
+            toastr?.error?.(err?.message ?? String(err));
+        }
+    });
+
     const showMode = () => {
         document.querySelectorAll("#slop_killer_panel .sk_api_block").forEach(el => {
             el.hidden = el.dataset.api !== s.rewriteApiMode;
         });
-        if (s.rewriteApiMode === "current") {
-            let model = "";
-            try { model = ctx().getChatCompletionModel?.() || ""; } catch { /* not a chat-completion connection */ }
-            $("sk_rewrite_current_model").textContent = model || "(현재 연결 설정을 따름)";
-        }
+        if (s.rewriteApiMode === "current") renderCurrentModel();
         if (s.rewriteApiMode === "profile") renderProfiles();
     };
 
