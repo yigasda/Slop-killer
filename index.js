@@ -939,7 +939,7 @@ function buildRewritePrompt(before, target, after, phrases) {
         '  KO  "손톱을 물어뜯었다": 데미안은 초조하게 손톱을 물어뜯었다 → 데미안은 불안한 듯 입술을 잘근 깨물었다',
         '  EN  "a shiver ran down her spine": A shiver ran down her spine. → A cold dread crept slowly through her chest.',
         '  EN  "German dictionary": The German dictionary lay open on the floor. → His worn study notes lay open on the floor.   (NOT: die Verlegenheit / das Wörterbuch — that just hides the same object behind another language)',
-        '  EN  "brassless—no, plain—": The mail sat beside a brassless—no, plain—dish of keys. → The mail sat beside a plain dish of keys.   (a decorative aside is just deleted, nothing put in its place)',
+        '  EN  "silent—no, still—": She waited in the silent—no, still—hallway. → She waited in the still hallway.   (a decorative aside is just deleted, nothing put in its place)',
         "  (Each stays one sentence, same meaning/emotion, similar length — but the whole sentence is reworded around the change, not just one word.)",
         "",
         ctxBefore ? `CONTEXT BEFORE (reference only, do not rewrite):\n${ctxBefore}` : "",
