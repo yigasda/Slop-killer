@@ -1976,7 +1976,7 @@ function buildPanel() {
                         <input id="sk_dragToBan" type="checkbox" ${s.dragToBan ? "checked" : ""}>
                         <span>텍스트 드래그로 금지어 추가</span>
                     </label>
-                    <p class="sk_hint">모바일·PC에서 메시지 일부를 선택하면 바로 금지어로 추가할 수 있는 버튼이 뜹니다. 네이티브 복사 기능과 함께 동작합니다.</p>
+                    <p class="sk_hint">모바일·PC에서 메시지 일부를 선택하면 바로 금지어로 추가할 수 있는 버튼이 뜹니다. 상태창처럼 감지에서 빼고 싶은 부분은 선택한 뒤 "제외"를 누르면 정규식을 만들어 보여줍니다. 네이티브 복사 기능과 함께 동작합니다.</p>
 
                     <hr>
                     <h4><i class="fa-solid fa-highlighter sk_h4_icon"></i>하이라이트</h4>
@@ -2596,20 +2596,89 @@ function renderIgnoreSuggestions() {
 let _ctxMenu = null;
 let _ctxMode = null;   // "tap" | "sel"
 
-function showCtxMenu(x, y, phrase, mode = "tap") {
-    hideCtxMenu();
-    if (!phrase) return;
+// ---- Drag-select → ignore-region regex -------------------------------
+// Turns a selected status panel into a regex that keeps only its fixed head
+// and tail and lets the middle vary ("[Status|HP 80|…]" → "\[Status\|.*?\]").
+function escapeRegexLiteral(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
-    const menu = document.createElement("div");
-    menu.className = "sk_ctx_menu";
-    menu.innerHTML = `
-        <span class="sk_ctx_phrase">"${escapeHtml(phrase)}"</span>
-        <button class="sk_ctx_btn">추가</button>
-    `;
-    document.body.appendChild(menu);
-    _ctxMenu = menu;
-    _ctxMode = mode;
+// Escape a marker, generalising digit runs so "Day 3" also matches "Day 12".
+function markerToRegex(str) {
+    return escapeRegexLiteral(str).replace(/\d+/g, "\\d+");
+}
 
+function selectionToIgnorePattern(text) {
+    const t = String(text || "").trim();
+    if (t.length < 2) return "";
+    // Head: leading symbols + first word + symbols glued to it ("[Status|", "【상태창】", "HP:")
+    let head = (t.match(/^[^\p{L}\p{N}\s]*[\p{L}\p{N}_]*[^\p{L}\p{N}\s]*/u) || [""])[0];
+    if (!head) head = t.slice(0, Math.min(6, t.length));
+    // A bare word is a weak anchor — pull in a number/separator right after it ("Day 3", "HP :")
+    if (/^[\p{L}\p{N}_]+$/u.test(head)) {
+        head += (t.slice(head.length).match(/^[ \t]*(?:\d+|[^\p{L}\p{N}\s]+)/u) || [""])[0];
+    }
+    const rest = t.slice(head.length);
+    if (!rest.trim()) return markerToRegex(t);
+
+    // Tail: a short closed bracket token ("【끝】", "[/Status]") or the closing symbols ("]")
+    let tail = "";
+    const tok = rest.match(/[\[【(<{「『《〔][^\[\]【】()<>{}「」『』《》〔〕\s\d]{1,20}[\]】)>}」』》〕]$/u);
+    const sym = rest.match(/[^\p{L}\p{N}\s]+$/u);
+    if (tok) tail = tok[0];
+    else if (sym) tail = sym[0];
+
+    if (tail) {
+        // Closing marker also appears inside the panel → lazy ".*?" would stop too early
+        const inner = rest.slice(0, rest.length - tail.length);
+        if (!inner.includes(tail)) return markerToRegex(head) + ".*?" + markerToRegex(tail);
+        return /\n/.test(t)
+            ? markerToRegex(head) + ".*?" + markerToRegex(tail) + "(?=[ \\t]*(?:\\n|$))"
+            : markerToRegex(head) + "[^\\n]*" + markerToRegex(tail);
+    }
+    // No closing marker: one line → to end of line; several lines → up to the last word
+    if (!/\n/.test(t)) return markerToRegex(head) + "[^\\n]*";
+    const lastWord = (rest.match(/[\p{L}\p{N}_]+$/u) || [""])[0];
+    return lastWord
+        ? markerToRegex(head) + ".*?" + markerToRegex(lastWord)
+        : markerToRegex(head) + "[^\\n]*";
+}
+
+// If the selection sits inside a custom tag (<tracker>, <status_block> …) that
+// exists in the raw message, exclude the whole tag block instead.
+function ignorePatternForSelection(range, text, mesEl) {
+    try {
+        const raw = ctx().chat?.[Number(mesEl?.getAttribute("mesid"))]?.mes || "";
+        let el = range?.commonAncestorContainer;
+        if (el && el.nodeType === Node.TEXT_NODE) el = el.parentElement;
+        for (; el && !el.classList?.contains("mes_text") && !el.classList?.contains("mes"); el = el.parentElement) {
+            const name = el.localName || "";
+            if (!/^[a-z][\w-]*$/.test(name) || SUGGEST_SKIP_TAGS.has(name)) continue;
+            const hit = raw.match(new RegExp(`<(${escapeRegexLiteral(name)})\\b[^>]*>`, "i"));
+            if (hit) return `<${hit[1]}\\b[^>]*>.*?</${hit[1]}>`;
+        }
+    } catch { /* fall through to marker-based pattern */ }
+    return selectionToIgnorePattern(text);
+}
+
+// How many recent AI messages a candidate ignore pattern matches (null = invalid regex).
+function countIgnorePatternHits(pattern) {
+    const line = String(pattern || "").trim();
+    if (!line) return null;
+    let re;
+    try {
+        const delim = line.match(/^\/(.*)\/([a-z]*)$/i);
+        re = delim ? new RegExp(delim[1], delim[2].includes("g") ? delim[2] : delim[2] + "g") : new RegExp(line, "gs");
+    } catch { return null; }
+    const msgs = (ctx().chat || []).filter(m =>
+        m && !m.is_user && !m.is_system && typeof m.mes === "string" && m.mes.trim()
+    ).slice(-getSettings().scanDepth);
+    let hit = 0;
+    for (const m of msgs) { re.lastIndex = 0; if (re.test(m.mes)) hit++; }
+    return { hit, total: msgs.length };
+}
+
+function placeCtxMenu(menu, x, y) {
     // 실제 렌더 크기를 재서 선택 중심 정렬 + 화면 안쪽으로 클램프
     const vw = window.innerWidth, vh = window.innerHeight;
     const mw = menu.offsetWidth, mh = menu.offsetHeight;
@@ -2620,12 +2689,78 @@ function showCtxMenu(x, y, phrase, mode = "tap") {
     top = Math.max(8, top);
     menu.style.left = `${left}px`;
     menu.style.top  = `${top}px`;
+}
 
-    menu.querySelector(".sk_ctx_btn").addEventListener("click", () => {
+// Second step of "제외": show the generated regex (editable) before it is added.
+function showIgnoreEditMenu(x, y, pattern) {
+    hideCtxMenu();
+    const menu = document.createElement("div");
+    menu.className = "sk_ctx_menu sk_ctx_edit";
+    menu.innerHTML = `
+        <input class="sk_ctx_input" type="text" spellcheck="false" autocapitalize="off" autocomplete="off">
+        <span class="sk_ctx_count"></span>
+        <button class="sk_ctx_btn">제외 추가</button>
+    `;
+    document.body.appendChild(menu);
+    _ctxMenu = menu;
+    _ctxMode = "edit";
+
+    const input = menu.querySelector(".sk_ctx_input");
+    const count = menu.querySelector(".sk_ctx_count");
+    input.value = pattern;
+    const refresh = () => {
+        const r = countIgnorePatternHits(input.value);
+        count.textContent = !r ? "정규식 오류"
+            : `최근 AI 메시지 ${r.total}개 중 ${r.hit}개에서 잡힘`;
+    };
+    input.addEventListener("input", refresh);
+    refresh();
+    placeCtxMenu(menu, x, y);
+
+    const commit = () => {
+        const v = input.value.trim();
+        if (!v || !countIgnorePatternHits(v)) { showCtxToast("정규식이 올바르지 않습니다"); return; }
+        listSettingAdd("ignoreRegexes", IGNORE_SPLIT, v);
+        showCtxToast("제외 영역에 추가됨");
+        hideCtxMenu();
+        window.getSelection()?.removeAllRanges?.();
+    };
+    menu.querySelector(".sk_ctx_btn").addEventListener("click", commit);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } });
+
+    setTimeout(() => document.addEventListener("pointerdown", _ctxOutside, { capture: true }), 0);
+}
+
+
+// opts.canBan=false hides "추가" (selection too long to be a banned phrase);
+// opts.ignorePattern adds "제외" (exclude the selected region from detection).
+function showCtxMenu(x, y, phrase, mode = "tap", opts = {}) {
+    hideCtxMenu();
+    if (!phrase) return;
+    const canBan = opts.canBan !== false;
+    const ignorePattern = opts.ignorePattern || "";
+    if (!canBan && !ignorePattern) return;
+
+    const menu = document.createElement("div");
+    menu.className = "sk_ctx_menu";
+    menu.innerHTML = `
+        <span class="sk_ctx_phrase">"${escapeHtml(phrase)}"</span>
+        ${canBan ? '<button class="sk_ctx_btn sk_ctx_ban">추가</button>' : ""}
+        ${ignorePattern ? '<button class="sk_ctx_btn sk_ctx_ignore">제외</button>' : ""}
+    `;
+    document.body.appendChild(menu);
+    _ctxMenu = menu;
+    _ctxMode = mode;
+    placeCtxMenu(menu, x, y);
+
+    menu.querySelector(".sk_ctx_ban")?.addEventListener("click", () => {
         addBanned(phrase);
         showCtxToast(`"${phrase}" 추가됨`);
         hideCtxMenu();
         window.getSelection()?.removeAllRanges?.();
+    });
+    menu.querySelector(".sk_ctx_ignore")?.addEventListener("click", () => {
+        showIgnoreEditMenu(x, y, ignorePattern);
     });
 
     // 탭 팝업만 바깥클릭으로 닫음. 선택 팝업은 selectionchange가 관리.
@@ -2636,7 +2771,10 @@ function showCtxMenu(x, y, phrase, mode = "tap") {
 
 function _ctxOutside(e) { if (!_ctxMenu?.contains(e.target)) hideCtxMenu(); }
 
-function hideCtxMenu() { _ctxMenu?.remove(); _ctxMenu = null; _ctxMode = null; }
+function hideCtxMenu() {
+    document.removeEventListener("pointerdown", _ctxOutside, { capture: true });
+    _ctxMenu?.remove(); _ctxMenu = null; _ctxMode = null;
+}
 
 function showCtxToast(msg) {
     const t = document.createElement("div");
@@ -2680,9 +2818,11 @@ function initChatContextMenu() {
         }
         clearTimeout(_selDebounce);
         _selDebounce = setTimeout(() => {
+            if (_ctxMode === "edit") return;   // 정규식 확인 창이 떠 있는 동안은 건드리지 않음
             const sel = window.getSelection();
-            const text = sel?.toString().trim().replace(/\s+/g, " ") ?? "";
-            const valid = text && text.length <= 120;
+            const rawSel = sel?.toString() ?? "";
+            const text = rawSel.trim().replace(/\s+/g, " ");
+            const valid = text && text.length <= 4000;
             const range = (valid && sel.rangeCount > 0) ? sel.getRangeAt(0) : null;
             const node = range?.commonAncestorContainer;
             const mes = node
@@ -2697,7 +2837,11 @@ function initChatContextMenu() {
                 Math.round((rect.left + rect.right) / 2),
                 Math.round(rect.bottom),
                 text,
-                "sel"
+                "sel",
+                {
+                    canBan: text.length <= 120,   // 긴 선택은 금지어가 아니라 제외 영역용
+                    ignorePattern: ignorePatternForSelection(range, rawSel, mes),
+                }
             );
         }, 80);
     });
