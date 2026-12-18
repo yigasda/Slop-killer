@@ -1994,8 +1994,40 @@ async function maybeAutoLearn(bannedPhrase, scope) {
     commit();
 }
 
+// Pattern bans are created only by the sentence-frame list. Anything typed or
+// drag-selected is a plain phrase, even if it happens to look like /…/.
+function plainPhrase(phrase) {
+    const str = String(phrase ?? "").trim();
+    return isRegexPhrase(str) ? str.replace(/^\/+|\/[a-z]*$/g, "") : str;
+}
+
+// Ban a detected sentence frame (stored as a /pattern/ entry, shown by its label).
+function addBannedFrame(src) {
+    const p = `/${src}/`;
+    if (!isRegexPhrase(p)) return;
+    phraseAdd("char", "banned", p); commit();
+}
+
+// Readable name for a stored frame ban: catalogue label, or the "~" shape
+// rebuilt from a discovered frame's pattern. Plain phrases come back unchanged.
+function phraseLabel(p) {
+    const src = regexPhraseSource(p);
+    if (src === null) return String(p);
+    const cat = FRAME_CATALOG.find(f => f.src === src);
+    if (cat) return cat.label;
+    const SEP = "[\\s,\"'*]+";
+    if (src.includes(FRAME_GAP)) {
+        return src.split(SEP).map(tok =>
+            tok.startsWith(FRAME_GAP)
+                ? "~" + tok.slice(FRAME_GAP.length).replace(/\\(.)/g, "$1")
+                : tok.replace(/\\(.)/g, "$1")
+        ).join(" ");
+    }
+    return String(p);
+}
+
 async function addBanned(phrase) {
-    const p = normalizePhrase(phrase); if (!p) return;
+    const p = normalizePhrase(plainPhrase(phrase)); if (!p) return;
     phraseAdd("char", "banned", p); commit();
     await maybeAutoLearn(p, "char");
 }
@@ -2008,7 +2040,7 @@ function removeFrom(kind, phrase) {
     phraseRemove("char", kind, p); commit();
 }
 async function addBannedGlobal(phrase) {
-    const p = normalizePhrase(phrase); if (!p) return;
+    const p = normalizePhrase(plainPhrase(phrase)); if (!p) return;
     phraseAdd("global", "banned", p); commit();
     await maybeAutoLearn(p, "global");
 }
@@ -2102,14 +2134,14 @@ function buildPanel() {
                     <div id="sk_ranking" class="sk_ranking"></div>
                     <div id="sk_frames_wrap" hidden>
                         <label>문장 틀 반복</label>
-                        <p class="sk_hint">단어는 달라도 같은 틀로 반복되는 문장입니다. ~ 자리에는 매번 다른 말이 들어갑니다. <i class="fa-solid fa-ban sk_ic_ban"></i> 누르면 정규식 금지어로 추가 · <i class="fa-solid fa-check sk_ic_allow"></i> 누르면 제외</p>
+                        <p class="sk_hint">단어는 달라도 같은 틀로 반복되는 문장입니다. ~ 자리에는 매번 다른 말이 들어갑니다. <i class="fa-solid fa-ban sk_ic_ban"></i> 누르면 금지어로 추가 · <i class="fa-solid fa-check sk_ic_allow"></i> 누르면 제외</p>
                         <div id="sk_frames" class="sk_ranking"></div>
                     </div>
                     <button id="sk_rescan" class="menu_button sk_rescan_btn">다시 스캔</button>
 
                     <hr>
                     <h4><i class="fa-solid fa-ban sk_h4_icon"></i>등록된 금지어</h4>
-                    <p class="sk_hint">위 목록에서 <i class="fa-solid fa-ban sk_ic_ban"></i>를 누르거나, 아래에 직접 입력해 추가할 수 있습니다. <code>/패턴/</code>처럼 슬래시로 감싸면 정규식 금지어가 됩니다 (예: <code>/마치 .{1,20}처럼/</code>).</p>
+                    <p class="sk_hint">위 목록에서 <i class="fa-solid fa-ban sk_ic_ban"></i>를 누르거나, 아래에 직접 입력해 추가할 수 있습니다.</p>
                     <div class="sk_ban_row">
                         <input id="sk_ban_input" type="text" class="text_pole" placeholder="금지할 표현 입력">
                         <button id="sk_ban_add" class="menu_button">추가</button>
@@ -2137,7 +2169,7 @@ function buildPanel() {
                 <!-- 글로벌 -->
                 <div class="sk_tab_panel" data-tab="global" hidden>
                     <h4><i class="fa-solid fa-earth-americas sk_h4_icon"></i>글로벌 금지어</h4>
-                    <p class="sk_hint">모든 캐릭터에 적용됩니다. 캐릭터별 금지어와 합쳐서 동작합니다. ▼ 누르면 현재 캐릭터로 옮깁니다. <code>/패턴/</code>으로 감싸면 정규식 금지어가 됩니다.</p>
+                    <p class="sk_hint">모든 캐릭터에 적용됩니다. 캐릭터별 금지어와 합쳐서 동작합니다. ▼ 누르면 현재 캐릭터로 옮깁니다.</p>
                     <div class="sk_ban_row">
                         <input id="sk_global_ban_input" type="text" class="text_pole" placeholder="글로벌 금지어 입력">
                         <button id="sk_global_ban_add" class="menu_button">추가</button>
@@ -2802,11 +2834,11 @@ function renderFrames() {
         <div class="sk_rank_row">
             <span class="sk_rank_count">×${f.count}</span>
             <span class="sk_rank_phrase" title="${escapeHtml("예: " + f.example)}">${escapeHtml(f.label)}</span>
-            <button class="menu_button sk_ban_btn" data-p="${escapeHtml("/" + f.src + "/")}" title="정규식 금지어로 추가"><i class="fa-solid fa-ban sk_ic_ban"></i></button>
+            <button class="menu_button sk_ban_btn" data-p="${escapeHtml(f.src)}" title="이 문장 틀을 금지어로 추가"><i class="fa-solid fa-ban sk_ic_ban"></i></button>
             <button class="menu_button sk_allow_btn" data-p="${escapeHtml(f.label)}" title="반복 아님으로 제외"><i class="fa-solid fa-check sk_ic_allow"></i></button>
         </div>`).join("");
     box.querySelectorAll(".sk_ban_btn").forEach(b =>
-        b.addEventListener("click", () => addBanned(b.dataset.p)));
+        b.addEventListener("click", () => addBannedFrame(b.dataset.p)));
     box.querySelectorAll(".sk_allow_btn").forEach(b =>
         b.addEventListener("click", () => addAllowed(b.dataset.p)));
 }
@@ -2837,7 +2869,7 @@ function renderStats() {
         ? rows.slice(0, 60).map(r => `
         <div class="sk_rank_row">
             <span class="sk_rank_count">×${r.c}</span>
-            <span class="sk_rank_phrase" title="${escapeHtml(r.p)}">${escapeHtml(r.p)}</span>
+            <span class="sk_rank_phrase" title="${escapeHtml(phraseLabel(r.p))}">${escapeHtml(phraseLabel(r.p))}</span>
             <span class="sk_stats_fixed">다시 씀 ${r.f}${r.s ? ` · 거부 ${r.s}` : ""}</span>
         </div>`).join("")
         : `<div class="sk_hint">걸린 금지어가 없습니다.</div>`;
@@ -2911,8 +2943,9 @@ function renderChipBox(id, list, kind, scope, filter) {
 
     box.innerHTML = arr.map(p => {
         const esc = escapeHtml(p);
+        const shown = escapeHtml(phraseLabel(p));
         return `<div class="sk_list_row">
-            <span class="sk_list_text" title="${esc}">${esc}</span>
+            <span class="sk_list_text" title="${shown}">${shown}</span>
             <button class="sk_list_move" data-p="${esc}" title="${moveTitle}">${moveArrow}</button>
             <button class="sk_list_remove" data-p="${esc}" title="제거">×</button>
         </div>`;
